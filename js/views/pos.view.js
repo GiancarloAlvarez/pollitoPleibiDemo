@@ -1,8 +1,8 @@
 import { icon } from '../components/icons.js';
-import { escapeHtml, money, calcTax, round2, normalize, nextOrderCode } from '../core/utils.js';
+import { escapeHtml, money, normalize, nextOrderCode } from '../core/utils.js';
 import { state, setCart, setFilter } from '../core/state.js';
 import { CATEGORIES } from '../data/seed.js';
-import { createOrder } from '../core/repo.js';
+import { createOrder, orderTotals } from '../core/repo.js';
 import { navigate } from '../core/router.js';
 import { showToast } from '../components/toast.js';
 import { openCheckoutModal } from '../components/modal.js';
@@ -11,10 +11,7 @@ import { currentCashSession } from '../core/cash.js';
 import { localEnabled } from '../core/local-client.js';
 
 function cartTotals() {
-  const subtotal = round2((state.cart || []).reduce((total, item) => total + Number(item.price) * Number(item.qty || 1), 0));
-  const rate = Number(state.settings.tax_rate ?? 0.18);
-  const tax = calcTax(subtotal, rate);
-  return { subtotal, tax, total: round2(subtotal + tax), rate };
+  return orderTotals(state.cart);
 }
 
 function productCard(product) {
@@ -47,9 +44,10 @@ function cartItem(item, index) {
 export function renderPos() {
   const filters = state.filters;
   const search = normalize(filters.posSearch);
-  const category = filters.posCategory;
-  const filtered = state.products.filter(product => product.available !== false
-    && (category === 'Todos' || product.category === category)
+  const availableProducts = state.products.filter(product => product.available !== false);
+  const categories = [...new Set([...CATEGORIES, ...availableProducts.map(product => product.category).filter(Boolean)])];
+  const category = categories.includes(filters.posCategory) ? filters.posCategory : 'Todos';
+  const filtered = availableProducts.filter(product => (category === 'Todos' || product.category === category)
     && (!search || normalize(product.name).includes(search)));
   const totals = cartTotals();
   const nextCode = nextOrderCode(state.orders);
@@ -72,7 +70,7 @@ export function renderPos() {
         </div>
       </div>
       <div class="category-tabs">
-        ${CATEGORIES.map(item => `<button class="${category === item ? 'selected' : ''}" data-pos-category="${escapeHtml(item)}">${escapeHtml(item)}</button>`).join('')}
+        ${categories.map(item => `<button class="${category === item ? 'selected' : ''}" data-pos-category="${escapeHtml(item)}">${escapeHtml(item)}</button>`).join('')}
       </div>
       <div class="product-grid">
         ${filtered.length ? filtered.map(productCard).join('') : '<div class="table-empty">No hay productos que coincidan con tu búsqueda.</div>'}
@@ -92,8 +90,8 @@ export function renderPos() {
         ${state.cart.length ? state.cart.map(cartItem).join('') : `<div class="empty-state">${icon('shopping-cart', 25)}<p>Tu carrito está vacío</p><small>Selecciona productos para comenzar</small></div>`}
       </div>
       <div class="cart-summary">
-        <div><span>Subtotal</span><b>${money(totals.subtotal)}</b></div>
-        <div><span>ITBIS <small>(${Math.round(totals.rate * 100)}%)</small></span><b>${money(totals.tax)}</b></div>
+        <div><span>Subtotal sin ITBIS</span><b>${money(totals.subtotal)}</b></div>
+        <div><span>ITBIS</span><b>${money(totals.tax)}</b></div>
         <div class="total-line"><span>Total</span><strong>${money(totals.total)}</strong></div>
         <button class="primary-btn full" data-action="checkout" ${state.cart.length ? '' : 'disabled'}>Cobrar ahora ${icon('credit-card', 17)}</button>
       </div>

@@ -36,7 +36,7 @@ const root = document.getElementById('app');
 
 function navItem({ route, label, active, iconName, badge, hide }) {
   if (hide) return '';
-  return `<button class="nav-item ${active ? 'active' : ''}" data-nav="${route}">${icon(iconName, 18)}<span>${label}</span>${badge ? `<em>${badge}</em>` : ''}</button>`;
+  return `<button class="nav-item ${active ? 'active' : ''}" data-nav="${route}" title="${escapeHtml(label)}">${icon(iconName, 18)}<span>${escapeHtml(label)}</span>${badge ? `<em>${badge}</em>` : ''}</button>`;
 }
 
 function crumbDetail(info) {
@@ -100,7 +100,7 @@ function shell(info, viewHtml) {
       </nav>
       <div class="sidebar-bottom">
         ${navItem({ route: 'config', label: 'Configuración', active: activeBase === 'config', iconName: 'settings', hide: !isAdmin })}
-        <button class="user-card" data-action="logout">
+        <button class="user-card" data-action="logout" aria-label="Cerrar sesión de ${escapeHtml(user.name)}" title="Cerrar sesión">
           <div class="avatar">${escapeHtml(initials(user.name))}</div>
           <div><strong>${escapeHtml(user.name)}</strong><small>${escapeHtml(user.role_name || '')}</small></div>
           ${icon('log-out', 16)}

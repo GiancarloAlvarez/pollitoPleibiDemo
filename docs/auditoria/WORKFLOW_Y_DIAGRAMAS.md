@@ -1,5 +1,32 @@
 # Workflow revisado y diagramas
 
+## Catálogo con precios finales (ITBIS incluido)
+
+Actualiza el POS antes de aplicar [la importación PP-030 a PP-036](../supabase/importar_catalogo_pp_030_036.sql).
+Al sincronizar el catálogo, `itbis_incluido` y `tasa_itbis` acompañan el precio.
+El POS separa base e impuesto para esos productos, suma ITBIS aparte solo a los
+precios base y usa el mismo total en el cobro y la orden guardada. Por ejemplo,
+RD$999 a una tasa del 18 % se desglosa como RD$846.61 + RD$152.39.
+
+Con sesión de Supabase, la sincronización directa envía los cambios de catálogo
+antes que las ventas. Una venta cuyos productos no se pueden confirmar por UUID
+queda pendiente con el producto afectado indicado en el error y las demás ventas
+pueden seguir sincronizándose. La primera descarga
+del catálogo recorre todas las páginas y el cursor propio de productos solo avanza
+cuando la lectura termina y no se omitieron filas con cambios locales pendientes.
+El servidor LAN conserva las operaciones en su cola local, con el envío a Supabase
+pendiente de implementación.
+
+## Actualización — cierre desde POS y proyecto Supabase nuevo
+
+POS → **Abrir caja** → registrar y sincronizar las órdenes → **Cerrar caja** →
+contar y declarar el efectivo → confirmar el arqueo → imprimir el Z si se necesita.
+El cierre remoto exige conexión y se detiene si hay órdenes pendientes de esa sesión
+en el navegador. El flujo de pruebas con Supabase empieza por ejecutar el
+[esquema completo](../supabase/schema_completo.sql) y dar de alta las cuentas desde
+Authentication, según la [guía](../supabase/README.md). El alta local no crea una
+identidad remota.
+
 ## Actualización de implementación — 2026-11-11
 
 El flujo de apertura de caja, comprobante comercial y confirmación compuesta de sync
@@ -227,3 +254,11 @@ erDiagram
 
 Resolver esas decisiones antes de cerrar contratos de implementación o afirmar
 que la plataforma satisface el workflow completo del negocio.
+
+### Inicio de sesión en la app estática
+
+Con conexión, una instalación nueva envía el inicio de sesión al proyecto Supabase predeterminado y exige un perfil activo vinculado al ID de Auth. La configuración guardada tiene prioridad. Sin conexión se usa el acceso local existente. Si el servicio LAN está activo, ese servicio recibe el inicio de sesión.
+
+Si el navegador tiene Supabase desactivado, puede activarlo desde el formulario con **Activar Supabase**.
+
+Desde el login, **Usar Supabase del proyecto** restaura la conexión predeterminada si la URL o clave guardada es distinta. La app estática obtiene estos valores de la configuración del navegador o de `js/config.js`. Las variables de entorno corresponden al servicio Node local.

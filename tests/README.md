@@ -130,3 +130,11 @@ hallazgos de la aplicación/esquema auditados; no se han corregido todavía.
 El resultado histórico del smoke no equivale a aprobación de seguridad ni a
 certificación del esquema actual. La suite remota anterior no fue ejecutada:
 contiene escrituras y varios nombres de campos que deben revisarse contra el DDL.
+
+## 10. Diseño compacto para terminales POS
+
+Desde `tests/`, ejecuta `node --test --test-name-pattern "POS compacto" audit/scenarios.test.mjs`.
+La prueba verifica que el catálogo y el botón de cobro queden a la vista a
+1024 × 768 y 819 × 614, sin desplazamiento horizontal de la página. La segunda
+medida representa aproximadamente el área útil de 1024 × 768 al 125 % de escala
+en pantalla completa; con el navegador en una ventana, el área útil puede variar.

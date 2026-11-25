@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { calculateOrderTotals } from '../js/core/utils.js';
 
 export function problem(message, status = 400) {
   return Object.assign(new Error(message), { status });
@@ -172,6 +173,7 @@ export class LocalStore {
           if (!text(input.name)) throw problem('El nombre del producto es obligatorio.');
           row = { ...base, name: text(input.name), category: text(input.category, 60),
             price: round(number(input.price, { positive: true })), cost: round(number(input.cost)),
+            itbis_incluido: before?.itbis_incluido === true, tasa_itbis: before?.tasa_itbis ?? null,
             available: input.available !== false, emoji: text(input.emoji, 8), color: text(input.color, 16) };
         } else if (store === 'inventory') {
           if (!text(input.name)) throw problem('El nombre del insumo es obligatorio.');
@@ -200,11 +202,11 @@ export class LocalStore {
           if (!product || product.deleted_at || !product.available) throw problem('Producto no disponible.', 409);
           if (Number(item.price) !== product.price) throw problem('El precio cambió; revisa la orden pendiente antes de confirmar.', 409);
           return { product_id: product.id, name: product.name, price: product.price, cost: product.cost,
+            itbis_incluido: product.itbis_incluido === true, tasa_itbis: product.tasa_itbis ?? null,
             qty: number(item.qty, { positive: true, integer: true }) };
         });
-        const subtotal = round(items.reduce((n, i) => n + i.price * i.qty, 0));
-        const rate = Number(this.get('settings', 'app')?.tax_rate ?? .18), tax = round(subtotal * rate);
-        if (Number(input.total) !== round(subtotal + tax)) throw problem('El total cambió; revisa la operación pendiente.', 409);
+        const { subtotal, tax, total } = calculateOrderTotals(items, Number(this.get('settings', 'app')?.tax_rate ?? .18));
+        if (Number(input.total) !== total) throw problem('El total cambió; revisa la operación pendiente.', 409);
         const max = this.rows('orders').reduce((n, o) => Math.max(n, Number(String(o.code).replace(/\D/g, '')) || 0), 1040);
         if (!['Efectivo', 'Tarjeta', 'Transferencia', 'Pendiente'].includes(input.payment_method)) throw problem('Método de pago no válido.');
         const paid = input.paid === true;
@@ -212,7 +214,7 @@ export class LocalStore {
         row = { id: input.id, code: `#${max + 1}`, user_id: user.id, customer: text(input.customer) || 'Mostrador',
           channel: ['Mostrador', 'Para llevar', 'Delivery'].includes(input.channel) ? input.channel : 'Mostrador',
           items, items_text: items.map(i => `${i.name} × ${i.qty}`).join(', '), status: 'Nueva', icon: 'new',
-          payment_method: paid ? input.payment_method : 'Pendiente', subtotal, tax, total: round(subtotal + tax), paid,
+          payment_method: paid ? input.payment_method : 'Pendiente', subtotal, tax, total, paid,
           created_at: input.created_at || now, updated_at: now, deleted_at: null };
       } else if (command.kind === 'order.advance') {
         requireRole(user, ['admin', 'cajero', 'cocina']); store = 'orders';

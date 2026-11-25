@@ -6,6 +6,8 @@ import { toRemote, remoteDetailRowsFor, pagoRow, fromRemote, REMOTE_TABLES, PUSH
 import { localEnabled, localStatus, flushLocalCommands } from './local-client.js';
 
 const LAST_SYNC_KEY = 'last_sync';
+const PRODUCT_SYNC_KEY = 'last_sync_products';
+const ORDER_PRODUCT_UNCONFIRMED = 'ORDER_PRODUCT_UNCONFIRMED';
 const PULL_TABLES = ['products', 'orders', 'inventory', 'suppliers', 'users', 'movements', 'settings'];
 let status = {
   state: 'local',
@@ -101,6 +103,21 @@ async function pushOrderCompound(order, attempt = 0) {
   if (attempt) delete payload.numero_orden;
   const compound = remoteDetailRowsFor(order);
   if (!compound.length) throw new Error('Orden sin detalles: se conserva pendiente para revisión.');
+  if (attempt === 0) {
+    const productIds = [...new Set(compound.map(detail => detail.producto_id).filter(Boolean))];
+    if (productIds.length) {
+      const table = await mapTable('products');
+      const query = new URLSearchParams({ select: 'id', id: `in.(${productIds.join(',')})` });
+      const products = await restRequest(`${table}?${query}`, { requireSession: true });
+      const found = new Set(products.map(product => product.id));
+      const missing = compound.find(detail => detail.producto_id && !found.has(detail.producto_id));
+      if (missing) {
+        const error = new Error(`Supabase no confirmó el producto «${missing.nombre_snapshot}» (${missing.producto_id}). La venta sigue pendiente.`);
+        error.code = ORDER_PRODUCT_UNCONFIRMED;
+        throw error;
+      }
+    }
+  }
   const payment = pagoRow(order);
   try {
     await upsertRow(await mapTable('orders'), payload, 'id');
@@ -142,6 +159,8 @@ function pushUnsupported(entry, reason) {
 async function pushOutbox() {
   const entries = await dbGetAll(STORES.OUTBOX);
   entries.sort((a, b) => {
+    const productPriority = Number(b.table === 'products') - Number(a.table === 'products');
+    if (productPriority) return productPriority;
     const byTime = String(a.created_at).localeCompare(String(b.created_at));
     if (byTime !== 0) return byTime;
     return (PUSH_RANK[a.table] ?? 99) - (PUSH_RANK[b.table] ?? 99);
@@ -151,7 +170,14 @@ async function pushOutbox() {
   const usersById = new Map(users.map(user => [String(user.id), user]));
   let pushed = 0;
   let skipped = 0;
+  let pendingError;
+  const failedProducts = new Set();
+  const blockedOrders = new Set();
+  const blockedProfiles = new Set();
   for (const entry of entries) {
+    if (entry.table === 'products' && failedProducts.has(entry.payload.id)) continue;
+    if (entry.table === 'orders' && blockedOrders.has(entry.payload.id)) continue;
+    if (entry.table === 'users' && blockedProfiles.has(entry.payload.remote_id)) continue;
     const ctx = {};
     // Conservar ventas demo para respaldo, sin enviarlas ni bloquear ventas reales.
     if (entry.table === 'orders' && entry.payload.demo_sale) {
@@ -192,9 +218,25 @@ async function pushOutbox() {
     } catch (error) {
       const row = { ...entry, attempts: (entry.attempts || 0) + 1 };
       await dbPut(STORES.OUTBOX, row);
+      if (entry.table === 'products') {
+        failedProducts.add(entry.payload.id);
+        pendingError ??= error;
+        continue;
+      }
+      if (entry.table === 'orders' && error.code === ORDER_PRODUCT_UNCONFIRMED) {
+        blockedOrders.add(entry.payload.id);
+        pendingError ??= error;
+        continue;
+      }
+      if (entry.table === 'users' && error.code === 'SUPABASE_PROFILE_AUTH_MISSING') {
+        blockedProfiles.add(entry.payload.remote_id);
+        pendingError ??= error;
+        continue;
+      }
       throw error;
     }
   }
+  if (pendingError) throw pendingError;
   return pushed;
 }
 
@@ -216,19 +258,25 @@ async function pullChanges() {
   for (const logical of PULL_TABLES) {
     const table = await mapTable(logical);
     const select = logical === 'orders' ? '*,orden_detalles(*)' : '*';
+    const productMeta = logical === 'products' ? await dbGet(STORES.META, PRODUCT_SYNC_KEY) : null;
     let rows;
     try {
-      rows = await pullRows(table, since, select);
+      rows = logical === 'products'
+        ? await pullRows(table, productMeta?.value, select, { paginate: true })
+        : await pullRows(table, since, select);
     } catch (error) {
-      if (logical === 'orders') throw error;
+      if (logical === 'orders' || logical === 'products') throw error;
       if (error.status === 404) continue;
       if (error.status === 400 || error.status === 401 || error.status === 403) continue;
       throw error;
     }
-    if (!Array.isArray(rows) || !rows.length) continue;
     const prepared = [];
+    let skippedPending = false;
     for (const remote of rows) {
-      if (pending.some(entry => entry.table === logical && entry.payload.id === remote.id)) continue;
+      if (pending.some(entry => entry.table === logical && entry.payload.id === remote.id)) {
+        skippedPending = true;
+        continue;
+      }
       const remoteTime = Date.parse(remote.updated_at || 0) || 0;
       const local = await findLocalRow(logical, remote);
       const localTime = Date.parse(local && local.updated_at ? local.updated_at : 0) || 0;
@@ -245,7 +293,11 @@ async function pullChanges() {
     if (prepared.length) {
       const { dbPutMany } = await import('./db.js');
       await dbPutMany(STORES[logical.toUpperCase()], prepared);
-      changed = true;
+      if (logical === 'products') window.dispatchEvent(new CustomEvent('sync:data'));
+      else changed = true;
+    }
+    if (logical === 'products') {
+      if (!skippedPending) await dbPut(STORES.META, { key: PRODUCT_SYNC_KEY, value: startedAt });
     }
   }
   await dbPut(STORES.META, { key: LAST_SYNC_KEY, value: startedAt });
@@ -280,8 +332,9 @@ export async function syncNow(options = {}) {
   }
   setStatus({ syncing: true, state: 'syncing', message: 'Sincronizando con Supabase…' });
   try {
-    await pushOutbox();
+    const pushError = await pushOutbox().then(() => null, error => error);
     await pullChanges();
+    if (pushError) throw pushError;
     await refreshPending();
     setStatus({ syncing: false, state: status.pending ? 'pending' : 'synced', message: status.pending
       ? `${status.pending} operaciones permanecen locales o pendientes; las ventas demo no se envían.` : 'Sincronizado con Supabase.' });
@@ -290,7 +343,8 @@ export async function syncNow(options = {}) {
     }
     return { ok: true };
   } catch (error) {
-    setStatus({ syncing: false, state: 'error', message: error.message || 'Error al sincronizar.' });
+    const pending = await refreshPending();
+    setStatus({ syncing: false, pending, state: 'error', message: error.message || 'Error al sincronizar.' });
     if (!options.silent) {
       window.dispatchEvent(new CustomEvent('sync:toast', { detail: { message: `No se pudo sincronizar: ${error.message}`, type: 'error' } }));
     }

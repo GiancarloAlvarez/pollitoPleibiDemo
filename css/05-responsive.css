@@ -1,1 +1,36 @@
 @media(max-width:1000px){.stat-grid{grid-template-columns:repeat(2,1fr)}.content-grid,.content-grid.lower,.pos-layout{grid-template-columns:1fr}.cart{min-height:unset}.kitchen-board{grid-template-columns:repeat(2,1fr)}}@media(max-width:700px){.sidebar{transform:translateX(-100%);transition:.25s;width:270px}.sidebar.open{transform:translateX(0)}.mobile-overlay{display:block;position:fixed;inset:0;background:#0007;z-index:10;visibility:hidden;opacity:0}.sidebar.open~.mobile-overlay{visibility:visible;opacity:1}.main-content{margin-left:0;width:100%}.topbar{height:62px;padding:0 16px}.menu-btn,.close-drawer{display:grid}.close-drawer{margin-left:auto;color:#fff}.crumb{font-size:11px}.crumb strong,.top-avatar{display:none}.page-content{padding:22px 16px}.welcome-row{align-items:flex-start;gap:15px;flex-direction:column}.welcome-row .secondary-btn,.welcome-row .primary-btn{align-self:stretch}.welcome-row h1{font-size:24px}.stat-grid{gap:9px}.stat-card{padding:14px}.stat-card>strong{font-size:18px}.content-grid{gap:10px}.panel{padding:16px}.donut-wrap{gap:16px}.donut{width:120px;height:120px}.donut:after{width:78px;height:78px}.product-grid{grid-template-columns:repeat(2,1fr)}.product-image{height:105px}.category-tabs{margin:14px 0}.kitchen-board,.inventory-stats,.report-grid,.settings-grid{grid-template-columns:1fr}.kitchen-column{min-height:200px}.login-page{display:block}.login-brand{min-height:290px;padding:25px 25px 30px}.brand-copy{margin:35px 0 25px}.brand-copy h1{font-size:32px}.brand-copy>p:last-child{font-size:12px}.value-points{display:flex;gap:18px}.value-points>div{display:block}.value-points svg{display:none}.value-points b{font-size:10px}.value-points small{font-size:8px}.login-form-wrap{padding:30px 22px}.mobile-login-brand{display:flex;align-items:center;gap:8px;margin-bottom:30px}.mobile-login-brand strong{font-size:16px}.mobile-login-brand span{color:var(--primary)}.login-brand>.brand-large{display:none}.shape-one,.shape-two{display:none}.form-heading h2{font-size:27px}.top-actions{gap:4px}.table-toolbar{align-items:stretch;flex-direction:column}.table-toolbar .search-box{max-width:none}}@media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}.dark .yellow,.dark .cream,.dark .tan,.dark .pink,.dark .lime{filter:saturate(.8) brightness(.75)}*{scrollbar-width:thin;scrollbar-color:var(--border) transparent}a{color:inherit}
+/* Diseño compacto para tabletas y terminales POS de 1024 × 768. */
+@media (min-width:701px) and (max-width:1120px){
+  .sidebar{width:84px;padding:18px 10px;overflow-y:auto}
+  .brand{justify-content:center}
+  .brand>div:not(.logo-mark),.location,.nav-label{display:none}
+  .nav-item{position:relative;justify-content:center;gap:0;padding:0}
+  .nav-item > span:not(.ico){position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  .nav-item em{position:absolute;top:4px;right:4px;margin:0;padding:2px 4px;font-size:8px}
+  .nav-item.active:before{position:absolute;left:0;top:50%;margin:0;transform:translateY(-50%)}
+  .user-card{justify-content:center;padding:9px 0}
+  .user-card>div:not(.avatar),.user-card>svg,.user-card>.ico{display:none}
+  .main-content{margin-left:84px;width:calc(100% - 84px)}
+  .topbar{height:64px;padding:0 20px}
+  .page-content{padding:20px}
+  .welcome-row{flex-wrap:wrap;gap:14px;margin-bottom:18px}
+  .welcome-row h1{font-size:24px}
+  .panel{padding:18px}
+  .product-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .product-card,.cart-item>div:nth-child(2){min-width:0;overflow-wrap:anywhere}
+  .product-image{height:100px}
+  .product-image span{font-size:38px}
+  .cart{padding:16px;min-height:0}
+  .pos-layout .qty button{width:32px;height:32px}
+  .pos-layout .qty span{min-width:22px;text-align:center}
+  .pos-layout .category-tabs{flex-wrap:wrap;overflow:visible}
+  .pos-layout .category-tabs button{padding:10px 14px}
+  .pos-layout .product-image small{opacity:1}
+}
+/* También conserva el carrito al lado cuando el escalado reduce el ancho útil. */
+@media (min-width:1001px) and (max-width:1120px), (min-width:800px) and (max-width:1000px) and (orientation:landscape){
+  .pos-layout{grid-template-columns:minmax(0,1fr) clamp(300px,33vw,330px);align-items:start}
+  .pos-products .product-grid{grid-template-columns:repeat(auto-fill,minmax(min(145px,100%),1fr))}
+  .pos-layout .cart{position:sticky;top:16px;max-height:max(330px,calc(100vh - 190px))}
+  .pos-layout .cart-items{overflow-y:auto;min-height:0}
+}

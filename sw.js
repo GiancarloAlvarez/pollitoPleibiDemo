@@ -1,4 +1,4 @@
-const CACHE = 'pollito-pleibi-v11-conexion-login';
+const CACHE = 'pollito-pleibi-v17-inventario-local';
 
 const ASSETS = [
   './',

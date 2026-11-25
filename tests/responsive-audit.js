@@ -10,7 +10,12 @@ const VIEWS = {
   productos: 'products', inventario: 'inventory', reportes: 'reports',
   proveedores: 'suppliers', usuarios: 'users', 'config/conexion': 'config',
 };
-const pts = { mobile: { width: 390, height: 844 }, tablet: { width: 768, height: 1024 } };
+const pts = {
+  mobile: { width: 390, height: 844 },
+  tablet: { width: 768, height: 1024 },
+  pos: { width: 1024, height: 768 },
+  posScaled: { width: 819, height: 614 },
+};
 
 import fs from 'node:fs';
 fs.mkdirSync('shots', { recursive: true });

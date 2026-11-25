@@ -5,6 +5,27 @@ let harness;
 before(async () => { harness = await browserHarness(); });
 after(async () => harness?.close());
 
+test('POS cobra RD$999 con ITBIS incluido y guarda el desglose sin recargarlo', async () => {
+  const { page, close } = await harness.page('cajero');
+  try {
+    const id = await page.evaluate(async () => {
+      const { dbPut, STORES } = await import('/js/core/db.js');
+      const { fromRemote } = await import('/js/core/schema-map.js');
+      const row = fromRemote('products', {
+        id: crypto.randomUUID(), codigo: 'PP-032', nombre: '20 alitas crujientes',
+        descripcion: 'Combos', precio: 999, itbis_incluido: true, tasa_itbis: 18,
+      });
+      await dbPut(STORES.PRODUCTS, row);
+      await (await import('/js/core/repo.js')).reload();
+      return row.id;
+    });
+    const order = await sale(page, id, 'QA precio final');
+    assert.deepEqual([order.subtotal, order.tax, order.total, order.items[0].price], [846.61, 152.39, 999, 999]);
+    await page.locator(`[data-receipt="${order.id}"]`).click();
+    assert.match(await page.locator('.commercial-receipt').innerText(), /Total: RD\$ 999\.00/);
+  } finally { await close(); }
+});
+
 test('POS exige apertura; comprobante conserva vendedor, fondo, precios y cambio', async () => {
   const session = await harness.page('cajero'); const p = session.page;
   try {
@@ -37,12 +58,12 @@ test('POS exige apertura; comprobante conserva vendedor, fondo, precios y cambio
   } finally { await session.close(); }
 });
 
-test('UI caja y recibo a 360, 768 y 1366; teclado y contraste del comprobante', async () => {
+test('UI caja y recibo a 360, 768, 1024 y 1366; teclado y contraste del comprobante', async () => {
   const session = await harness.page('cajero'); const p = session.page;
   try {
     const id = await p.evaluate(async () => (await import('/js/core/state.js')).state.products[0].id);
     const order = await sale(p, id, 'QA responsive');
-    for (const [width, height] of [[360,800],[768,1024],[1366,768]]) {
+    for (const [width, height] of [[360,800],[768,1024],[1024,768],[1366,768]]) {
       await p.setViewportSize({ width, height });
       await nav(p, 'pos');
       assert.ok(await p.locator('[data-action=close-cash]').isVisible());

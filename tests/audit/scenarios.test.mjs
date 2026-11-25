@@ -24,3 +24,23 @@ test('E7 enlaces URL respetan la matriz de roles y subrutas',async()=>{
  const{page:p,close}=await harness.page('admin');
  try{for(const route of ['usuarios','config/roles','productos/nuevo','inventario/entrada']){await nav(p,route);assert.equal(await p.evaluate(()=>location.hash),`#/${route}`)}}finally{await close()}
 });
+test('POS compacto conserva catálogo y cobro visibles a 1024x768 y 819x614',async()=>{
+ const{page:p,close}=await harness.page('admin');
+ try{
+  await nav(p,'pos');
+  for(const [width,height] of [[1024,768],[819,614]]){
+   await p.setViewportSize({width,height});
+   const catalog=await p.locator('.pos-products').boundingBox();
+   const cart=await p.locator('.cart').boundingBox();
+   const checkout=await p.locator('[data-action=checkout]').boundingBox();
+   assert.ok(catalog&&cart&&cart.x>=catalog.x+catalog.width,`Carrito debajo del catálogo a ${width}x${height}`);
+   assert.ok(checkout&&checkout.y>=0&&checkout.y+checkout.height<=height,`Cobro fuera de vista a ${width}x${height}`);
+   assert.ok(await p.locator('.product-card').evaluateAll(cards=>cards.length>0&&cards.every(card=>card.getBoundingClientRect().width>=120)));
+   assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth));
+   const navButton=p.getByRole('button',{name:'Punto de venta',exact:true});
+   assert.ok(await navButton.locator('.ico').isVisible());
+   await navButton.focus();
+   assert.ok(await navButton.evaluate(button=>button===document.activeElement));
+  }
+ }finally{await close()}
+});

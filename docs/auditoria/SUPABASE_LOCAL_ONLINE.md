@@ -100,6 +100,8 @@ campos locales. Esa incompatibilidad fue reproducida y debe corregirse antes de
 afirmar que una venta se guardó completa en cloud.
 
 ### Persistencia local
+
+La entrada de inventario en IndexedDB lee el saldo vigente y guarda el nuevo saldo, el movimiento y ambos registros de la cola en una sola transacción. El movimiento conserva los saldos anterior y resultante. El servidor LAN utiliza su propia transacción SQLite y conserva los pendientes en `cloud_outbox`. El envío de esa cola a Supabase sigue pendiente.
 - Guardar orden/evento y outbox en la misma transacción IndexedDB.
 - No perder el UUID al reintentar una acción cuyo resultado es incierto.
 - Mantener pendiente/error visible hasta ACK de operación completa.

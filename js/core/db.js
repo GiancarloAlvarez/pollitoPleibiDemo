@@ -195,17 +195,29 @@ export async function dbReady() {
 }
 
 // Una orden pendiente y su cola LAN deben confirmarse juntas, nunca en dos escrituras.
-export async function dbAtomicPut(entries) {
+export async function dbAtomicPut(entries, read) {
   const db = await openDb();
   if (!db) throw new Error('No se pudo abrir el almacenamiento seguro del dispositivo. No se confirmó la operación.');
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([...new Set(entries.map(entry => entry.store))], 'readwrite');
-    try {
-      for (const entry of entries) tx.objectStore(entry.store).put(entry.value);
-    } catch (error) { tx.abort(); reject(error); return; }
+    const stores = read ? read.stores : entries.map(entry => entry.store);
+    const tx = db.transaction([...new Set(stores)], 'readwrite');
+    const write = (build) => {
+      try {
+        for (const entry of build()) tx.objectStore(entry.store).put(entry.value);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
+    };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('No se guardó la operación.'));
+    if (read) {
+      const request = tx.objectStore(read.store).get(read.key);
+      request.onsuccess = () => write(() => read.buildEntries(request.result));
+    } else {
+      write(() => entries);
+    }
   });
 }
 

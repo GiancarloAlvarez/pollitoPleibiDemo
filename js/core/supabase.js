@@ -212,7 +212,7 @@ export async function restRequest(path, options = {}) {
   if (!config.url || !config.anonKey) throw new Error('Supabase no está configurado.');
   const method = (options.method || 'GET').toUpperCase();
   const token = options.token || await accessToken();
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !token) throw sessionRequired();
+  if ((options.requireSession || !['GET', 'HEAD', 'OPTIONS'].includes(method)) && !token) throw sessionRequired();
   const headers = {
     ...(await authHeaders(token)),
     ...(options.headers || {}),
@@ -232,6 +232,10 @@ export async function restRequest(path, options = {}) {
     return await parseResponse(response);
   } catch (error) {
     const code = error.data && typeof error.data === 'object' ? error.data.code : null;
+    if (code === '23503' && /\bperfiles_id_fkey\b/i.test(error.message)) {
+      error.code = 'SUPABASE_PROFILE_AUTH_MISSING';
+      error.message = 'El perfil pendiente apunta a un UUID que no existe en Supabase Authentication. Verifica la cuenta y el proyecto de destino. El cambio del perfil sigue en cola.';
+    }
     if (code === 'PGRST202' || /could not find the function/i.test(error.message)) {
       const fn = String(path).replace(/^rpc\//, '').split('?')[0];
       throw schemaError(path, 'SUPABASE_SCHEMA_OUTDATED',
@@ -273,14 +277,26 @@ export async function deleteRow(table, id) {
   });
 }
 
-export async function pullRows(table, since, select = '*') {
+export async function pullRows(table, since, select = '*', { paginate = false } = {}) {
   const params = new URLSearchParams({
     select,
-    order: 'updated_at.asc',
+    order: paginate ? 'id.asc' : 'updated_at.asc',
     limit: '1000',
   });
   if (since) params.set('updated_at', `gt.${since}`);
-  return restRequest(`${table}?${params.toString()}`);
+  if (!paginate) return restRequest(`${table}?${params}`);
+  const rows = [];
+  for (;;) {
+    const page = await restRequest(`${table}?${params}`, { requireSession: true });
+    if (!Array.isArray(page)) throw new Error('Supabase devolvió una respuesta de catálogo inválida.');
+    if (!page.length) return rows;
+    const lastId = page.at(-1)?.id;
+    if (!lastId || params.get('id') === `gt.${lastId}`) {
+      throw new Error('No se pudo completar la descarga del catálogo.');
+    }
+    rows.push(...page);
+    params.set('id', `gt.${lastId}`);
+  }
 }
 
 export function remoteRole(user) {

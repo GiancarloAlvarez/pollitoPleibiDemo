@@ -3,7 +3,7 @@ import {
 } from './db.js';
 import { buildSeed, DEMO_PASSWORD } from '../data/seed.js';
 import {
-  uid, round2, calcTax, nextOrderCode, normalize, hashPassword, randomSalt, startOfDay,
+  uid, round2, calculateOrderTotals, nextOrderCode, normalize, hashPassword, randomSalt, startOfDay,
 } from './utils.js';
 import { SCHEMA_VERSION } from '../config.js';
 import { store, state, loadCart, saveCart } from './state.js';
@@ -116,21 +116,22 @@ export function nextOrderNumber() {
 }
 
 export function orderTotals(items) {
-  const subtotal = round2((items || []).reduce((total, item) => total + Number(item.price) * Number(item.qty || 1), 0));
-  const rate = Number(state.settings.tax_rate ?? 0.18);
-  const tax = calcTax(subtotal, rate);
-  return { subtotal, tax, total: round2(subtotal + tax) };
+  return calculateOrderTotals(items, Number(state.settings.tax_rate ?? 0.18));
+}
+
+function pendingWrite(table, row) {
+  return [
+    { store: table, value: row },
+    { store: STORES.OUTBOX, value: { id: uid(), table, op: 'upsert', payload: row,
+      created_at: new Date().toISOString(), attempts: 0 } },
+  ];
 }
 
 async function persist(table, row) {
   if (localEnabled()) {
     return localCommand('entity.upsert', { store: table, row }, { row, store: table });
   }
-  await dbAtomicPut([
-    { store: table, value: row },
-    { store: STORES.OUTBOX, value: { id: uid(), table, op: 'upsert', payload: row,
-      created_at: new Date().toISOString(), attempts: 0 } },
-  ]);
+  await dbAtomicPut(pendingWrite(table, row));
   await refreshPending();
   scheduleSync(1200);
   return row;
@@ -146,9 +147,12 @@ export async function saveProduct(input) {
   const existing = input.id ? await dbGet(STORES.PRODUCTS, input.id) : null;
   const row = {
     id: existing ? existing.id : uid(),
+    ...(existing?.codigo ? { codigo: existing.codigo } : {}),
     name,
     category: String(input.category || 'Combos').trim(),
     price: round2(price),
+    itbis_incluido: existing?.itbis_incluido === true,
+    tasa_itbis: existing?.tasa_itbis ?? null,
     cost: input.cost === '' || input.cost == null ? round2(price * 0.39) : round2(Number(input.cost) || 0),
     color: String(input.color || 'gold'),
     emoji: String(input.emoji || '🍗'),
@@ -217,45 +221,59 @@ export async function addInventoryEntry(input) {
   if (!itemId) throw new Error('Selecciona un insumo.');
   const quantity = Number(input.quantity);
   if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('La cantidad debe ser mayor que cero.');
-  const item = await dbGet(STORES.INVENTORY, itemId);
-  if (!item) throw new Error('Insumo no encontrado.');
-  const user = state.user;
-  const now = new Date().toISOString();
-  const unitCost = input.unitCost === '' || input.unitCost == null ? item.unit_cost : Number(input.unitCost);
-  const updatedItem = {
-    ...item,
-    stock: round2(Number(item.stock) + quantity),
-    unit_cost: round2(unitCost),
-    updated_at: now,
-  };
-  const movement = {
-    id: uid(),
-    type: 'entrada',
-    item_id: item.id,
-    item_name: item.name,
-    quantity: round2(quantity),
-    unit: String(input.unit || item.unit),
-    unit_cost: round2(unitCost),
-    supplier_id: input.supplierId || null,
-    user_id: user ? user.id : null,
-    user_name: user ? user.name : 'Sistema',
-    note: String(input.note || '').trim(),
-    total: round2(quantity * unitCost),
-    stock_after: round2(updatedItem.stock),
-    created_at: now,
-    updated_at: now,
-    deleted_at: null,
+  const buildEntry = item => {
+    if (!item) throw new Error('Insumo no encontrado.');
+    const user = state.user;
+    const now = new Date().toISOString();
+    const unitCost = input.unitCost === '' || input.unitCost == null ? item.unit_cost : Number(input.unitCost);
+    const updatedItem = {
+      ...item,
+      stock: round2(Number(item.stock) + quantity),
+      unit_cost: round2(unitCost),
+      updated_at: now,
+    };
+    const movement = {
+      id: uid(),
+      type: 'entrada',
+      item_id: item.id,
+      item_name: item.name,
+      quantity: round2(quantity),
+      unit: String(input.unit || item.unit),
+      unit_cost: round2(unitCost),
+      supplier_id: input.supplierId || null,
+      user_id: user ? user.id : null,
+      user_name: user ? user.name : 'Sistema',
+      note: String(input.note || '').trim(),
+      total: round2(quantity * unitCost),
+      stock_before: Number(item.stock),
+      stock_after: round2(updatedItem.stock),
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
+    return { item: updatedItem, movement };
   };
   if (localEnabled()) {
+    const { item: updatedItem, movement } = buildEntry(await dbGet(STORES.INVENTORY, itemId));
     const result = await localCommand('inventory.entry', input,
       { id: movement.id, row: updatedItem, store: 'inventory', extraRows: [{ store: 'movements', row: movement }] });
     await reload();
     return { item: result, movement };
   }
-  await persist(STORES.INVENTORY, updatedItem);
-  await persist(STORES.MOVEMENTS, movement);
+  let entry;
+  await dbAtomicPut(null, {
+    store: STORES.INVENTORY,
+    key: itemId,
+    stores: [STORES.INVENTORY, STORES.MOVEMENTS, STORES.OUTBOX],
+    buildEntries(item) {
+      entry = buildEntry(item);
+      return [...pendingWrite(STORES.INVENTORY, entry.item), ...pendingWrite(STORES.MOVEMENTS, entry.movement)];
+    },
+  });
+  await refreshPending();
+  scheduleSync(1200);
   await reload();
-  return { item: updatedItem, movement };
+  return entry;
 }
 
 export async function saveSupplier(input) {
@@ -382,6 +400,8 @@ export async function createOrder({ items, customer, channel = 'Mostrador', paym
     product_id: item.id,
     name: item.name,
     price: Number(item.price) || 0,
+    itbis_incluido: item.itbis_incluido === true,
+    tasa_itbis: item.tasa_itbis ?? null,
     cost: Number(item.cost) || 0,
     qty: Number(item.qty) || 1,
   }));

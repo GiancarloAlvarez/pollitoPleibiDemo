@@ -3,6 +3,37 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { asRole, fixture, ids } from './database-harness.mjs';
 
+test('La migración de integridad conserva precios históricos y corrige el esquema existente', async () => {
+  const db = await fixture();
+  try {
+    const migration = await readFile(new URL('../../docs/supabase/20261125_integridad_base.sql', import.meta.url), 'utf8');
+    await db.exec(`ALTER TABLE public.productos DROP CONSTRAINT productos_precio_no_negativo;
+      CREATE OR REPLACE FUNCTION public.es_admin() RETURNS boolean
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT true $$;`);
+    const { rows: [{ precio }] } = await db.query('SELECT precio FROM public.productos WHERE id = $1', [ids.product]);
+    await db.query('UPDATE public.productos SET precio = -1 WHERE id = $1', [ids.product]);
+    await assert.rejects(db.exec(migration), /Existen productos con precio negativo/);
+    await db.exec('ROLLBACK');
+    const { rows: [unchanged] } = await db.query('SELECT precio, public.es_admin() AS admin FROM public.productos WHERE id = $1', [ids.product]);
+    assert.equal(Number(unchanged.precio), -1);
+    assert.equal(unchanged.admin, true);
+    await db.query('UPDATE public.productos SET precio = $1 WHERE id = $2', [precio, ids.product]);
+    await db.exec(migration);
+    await db.exec(migration);
+    await asRole(db, 'authenticated', ids.admin, async q => {
+      const { rows: [row] } = await q.query('SELECT precio, public.es_admin() AS admin FROM public.productos WHERE id = $1', [ids.product]);
+      assert.deepEqual(row, { precio, admin: true });
+      await assert.rejects(q.query('UPDATE public.productos SET precio = -1 WHERE id = $1', [ids.product]), { code: '23514' });
+    });
+    await asRole(db, 'authenticated', ids.admin, async q => {
+      const { rows: [row] } = await q.query('SELECT public.es_admin() AS admin');
+      assert.equal(row.admin, false);
+    }, q => q.query('UPDATE public.perfiles SET activo = false WHERE id = $1', [ids.admin]));
+  } finally {
+    await db.close();
+  }
+});
+
 test('El esquema completo arranca desde cero y permite autenticar el perfil de caja y cerrar', async () => {
   const db = await fixture({ fullSchema: true });
   try {

@@ -20,6 +20,27 @@ export function calcTax(subtotal, rate = 0.18) {
   return round2((Number(subtotal) || 0) * (Number(rate) || 0));
 }
 
+export function calculateOrderTotals(items, rate = 0.18) {
+  let base = 0;
+  let includedBase = 0;
+  let includedTax = 0;
+  for (const item of items || []) {
+    const line = Number(item.price) * Number(item.qty || 1);
+    if (item.itbis_incluido !== true) {
+      base += line;
+      continue;
+    }
+    const percent = item.tasa_itbis == null ? Number(rate) * 100 : Number(item.tasa_itbis);
+    const lineCents = Math.round(line * 100);
+    const netCents = Math.round(lineCents / (1 + percent / 100));
+    includedBase += netCents;
+    includedTax += lineCents - netCents;
+  }
+  const subtotal = round2(round2(base) + includedBase / 100);
+  const tax = round2(calcTax(round2(base), rate) + includedTax / 100);
+  return { subtotal, tax, total: round2(subtotal + tax) };
+}
+
 export function sum(values) {
   return (values || []).reduce((total, value) => total + (Number(value) || 0), 0);
 }
