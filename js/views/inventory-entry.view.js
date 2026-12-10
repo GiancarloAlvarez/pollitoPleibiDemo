@@ -1,7 +1,9 @@
 import { icon } from '../components/icons.js';
 import { escapeHtml, money, round2 } from '../core/utils.js';
 import { state } from '../core/state.js';
-import { addInventoryEntry, saveInventory } from '../core/repo.js';
+import { addInventoryAdjustment, addInventoryEntry, saveInventory } from '../core/repo.js';
+import { getSupabaseConfig } from '../config.js';
+import { localEnabled } from '../core/local-client.js';
 import { navigate } from '../core/router.js';
 import { showToast, toastError } from '../components/toast.js';
 
@@ -14,17 +16,19 @@ function supplierOptions() {
 }
 
 export function renderInventoryEntry() {
+  const adjustments = !localEnabled() && getSupabaseConfig().transactionalSales === true && state.user?.remote_id;
   return `<div class="welcome-row compact">
     <div>
       <p class="eyebrow">OPERACIONES · ENTRADA DE INVENTARIO</p>
-      <h1>Registrar entrada</h1>
+      <h1>${adjustments ? 'Registrar movimiento' : 'Registrar entrada'}</h1>
       <p class="muted">Actualiza las existencias de un insumo y deja registro del movimiento.</p>
     </div>
     <button class="secondary-btn" data-nav="inventario">${icon('arrow-left', 16)} Volver al inventario</button>
   </div>
   <section class="panel form-view">
-    <div class="panel-heading"><div><h3>Datos de la entrada</h3><p>La cantidad se sumará al stock actual del insumo.</p></div></div>
+    <div class="panel-heading"><div><h3>${adjustments ? 'Datos del movimiento' : 'Datos de la entrada'}</h3><p>${adjustments ? 'El movimiento se aplicará al saldo actual del insumo.' : 'La cantidad se sumará al stock actual del insumo.'}</p></div></div>
     <form id="inventory-entry-form" novalidate>
+      ${adjustments ? '<label>Tipo de movimiento<select name="movementType"><option value="entrada">Entrada</option><option value="ajuste">Ajuste</option></select></label>' : ''}
       <div class="form-row-inline" style="border-top:0;padding-top:0;margin-top:0">
         <span><b>¿El insumo ya existe?</b><small>Si es nuevo, activa la opción para crearlo.</small></span>
         <label class="check-label"><input type="checkbox" id="new-item-toggle"> Es un insumo nuevo</label>
@@ -54,7 +58,7 @@ export function renderInventoryEntry() {
       <p class="form-hint" id="item-hint"></p>
       <div class="form-actions">
         <button type="button" class="secondary-btn" data-nav="inventario">Cancelar</button>
-        <button class="primary-btn" type="submit">${icon('save', 16)} Guardar entrada</button>
+        <button class="primary-btn" type="submit">${icon('save', 16)} <span>Guardar entrada</span></button>
       </div>
     </form>
   </section>`;
@@ -69,6 +73,10 @@ export function bindInventoryEntry(root) {
   const itemSelect = form.querySelector('select[name="itemId"]');
   const unitField = form.querySelector('select[name="unit"]');
   const costField = form.querySelector('input[name="unitCost"]');
+  const submit = form.querySelector('button[type="submit"]');
+  const movementType = form.elements.namedItem('movementType');
+  const quantity = form.elements.namedItem('quantity');
+  const note = form.elements.namedItem('note');
   const hint = root.querySelector('#item-hint');
 
   const updateHint = () => {
@@ -78,7 +86,12 @@ export function bindInventoryEntry(root) {
       return;
     }
     unitField.value = item.unit;
-    costField.value = item.unit_cost;
+    if (movementType) {
+      costField.value = '';
+      costField.placeholder = String(item.unit_cost);
+    } else {
+      costField.value = item.unit_cost;
+    }
     const low = Number(item.stock) < Number(item.min);
     hint.textContent = `Stock actual: ${item.stock} ${item.unit} · Mínimo: ${item.min} ${item.unit} · Valor actual: ${money(round2(item.stock * item.unit_cost))}${low ? ' · Stock bajo' : ''}`;
   };
@@ -86,15 +99,30 @@ export function bindInventoryEntry(root) {
   itemSelect.addEventListener('change', updateHint);
   updateHint();
 
-  toggle.addEventListener('change', () => {
+  const updateFields = () => {
+    const adjusting = movementType?.value === 'ajuste';
+    if (adjusting) toggle.checked = false;
+    toggle.disabled = adjusting;
     existingFields.hidden = toggle.checked;
     newFields.hidden = !toggle.checked;
     itemSelect.required = !toggle.checked;
-  });
+    costField.disabled = adjusting;
+    form.elements.namedItem('supplierId').disabled = adjusting;
+    note.required = adjusting;
+    quantity.min = adjusting ? '' : '0.01';
+    quantity.placeholder = adjusting ? '+5 o -5' : '0';
+    submit.querySelector('span').textContent = adjusting ? 'Guardar ajuste' : 'Guardar entrada';
+  };
+  toggle.addEventListener('change', updateFields);
+  movementType?.addEventListener('change', updateFields);
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
     const data = new FormData(form);
+    let createdItem;
+    const adjusting = data.get('movementType') === 'ajuste';
     try {
       let itemId = data.get('itemId');
       if (toggle.checked) {
@@ -106,20 +134,34 @@ export function bindInventoryEntry(root) {
           min: data.get('new_min'),
           unit_cost: data.get('unitCost') || 0,
         });
+        createdItem = created;
         itemId = created.id;
       }
-      const result = await addInventoryEntry({
+      const register = adjusting ? addInventoryAdjustment : addInventoryEntry;
+      const result = await register({
         itemId,
         quantity: data.get('quantity'),
-        unit: data.get('unit'),
+        unit: createdItem?.unit ?? data.get('unit'),
         unitCost: data.get('unitCost'),
         supplierId: data.get('supplierId') || null,
         note: data.get('note'),
       });
-      showToast(`Entrada registrada: ${result.item.name}`, 'success');
+      showToast(`${adjusting ? 'Ajuste registrado' : 'Entrada registrada'}: ${result.item.name}`, 'success');
       navigate('inventario');
     } catch (error) {
+      if (createdItem) {
+        const option = document.createElement('option');
+        option.value = createdItem.id;
+        option.textContent = createdItem.name;
+        itemSelect.append(option);
+        itemSelect.value = createdItem.id;
+        toggle.checked = false;
+        updateFields();
+        updateHint();
+      }
       toastError(error);
+    } finally {
+      submit.disabled = false;
     }
   });
 }

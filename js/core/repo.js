@@ -5,7 +5,7 @@ import { buildSeed, DEMO_PASSWORD } from '../data/seed.js';
 import {
   uid, round2, calculateOrderTotals, nextOrderCode, normalize, hashPassword, randomSalt, startOfDay,
 } from './utils.js';
-import { SCHEMA_VERSION } from '../config.js';
+import { getSupabaseConfig, SCHEMA_VERSION } from '../config.js';
 import { store, state, loadCart, saveCart } from './state.js';
 import { refreshPending, scheduleSync } from './sync.js';
 import { requireRole } from './permissions.js';
@@ -119,19 +119,19 @@ export function orderTotals(items) {
   return calculateOrderTotals(items, Number(state.settings.tax_rate ?? 0.18));
 }
 
-function pendingWrite(table, row) {
+function pendingWrite(table, row, op = 'upsert') {
   return [
     { store: table, value: row },
-    { store: STORES.OUTBOX, value: { id: uid(), table, op: 'upsert', payload: row,
+    { store: STORES.OUTBOX, value: { id: uid(), table, op, payload: row,
       created_at: new Date().toISOString(), attempts: 0 } },
   ];
 }
 
-async function persist(table, row) {
+async function persist(table, row, op) {
   if (localEnabled()) {
     return localCommand('entity.upsert', { store: table, row }, { row, store: table });
   }
-  await dbAtomicPut(pendingWrite(table, row));
+  await dbAtomicPut(pendingWrite(table, row, op));
   await refreshPending();
   scheduleSync(1200);
   return row;
@@ -198,6 +198,10 @@ export async function saveInventory(input) {
   if ([stock, min, unitCost].some(value => !Number.isFinite(value) || value < 0)) {
     throw new Error('Las cantidades y costos deben ser números positivos.');
   }
+  const transactional = !localEnabled() && getSupabaseConfig().transactionalSales === true && state.user.remote_id;
+  if (transactional && round2(stock) !== Number(existing?.stock ?? 0)) {
+    throw new Error('Registra un movimiento de inventario para cambiar el saldo.');
+  }
   const row = {
     id: existing ? existing.id : uid(),
     name,
@@ -210,48 +214,70 @@ export async function saveInventory(input) {
     updated_at: now,
     deleted_at: null,
   };
-  await persist(STORES.INVENTORY, row);
+  await persist(STORES.INVENTORY, row, transactional ? 'inventory_metadata' : undefined);
   await reload();
   return row;
 }
 
 export async function addInventoryEntry(input) {
+  return recordInventoryMovement(input, 'entrada');
+}
+
+export async function addInventoryAdjustment(input) {
+  return recordInventoryMovement(input, 'ajuste');
+}
+
+async function recordInventoryMovement(input, type) {
   requireRole();
   const itemId = String(input.itemId || '');
   if (!itemId) throw new Error('Selecciona un insumo.');
   const quantity = Number(input.quantity);
-  if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('La cantidad debe ser mayor que cero.');
+  const transactional = !localEnabled() && getSupabaseConfig().transactionalSales === true && state.user.remote_id;
+  const note = String(input.note || '').trim();
+  if (type === 'ajuste' && (!transactional || !note)) {
+    throw new Error('El ajuste requiere sincronización transaccional y un motivo.');
+  }
+  if (!Number.isFinite(quantity) || quantity === 0 || (type === 'entrada' && quantity < 0)) {
+    throw new Error(type === 'entrada' ? 'La cantidad debe ser mayor que cero.' : 'Indica cuánto sumar o restar.');
+  }
+  if (transactional && quantity !== round2(quantity)) throw new Error('Usa como máximo dos decimales.');
   const buildEntry = item => {
     if (!item) throw new Error('Insumo no encontrado.');
     const user = state.user;
     const now = new Date().toISOString();
-    const unitCost = input.unitCost === '' || input.unitCost == null ? item.unit_cost : Number(input.unitCost);
+    const unit = String(input.unit || item.unit).trim();
+    const hasCost = type === 'entrada' && input.unitCost !== '' && input.unitCost != null;
+    const unitCost = hasCost ? Number(input.unitCost) : item.unit_cost;
+    const stock = round2(Number(item.stock) + quantity);
+    if (transactional && (unit !== item.unit || !Number.isFinite(unitCost) || unitCost < 0 || stock < 0)) {
+      throw new Error('Revisa la unidad, el costo y el saldo disponible del insumo.');
+    }
     const updatedItem = {
       ...item,
-      stock: round2(Number(item.stock) + quantity),
+      stock,
       unit_cost: round2(unitCost),
       updated_at: now,
     };
     const movement = {
       id: uid(),
-      type: 'entrada',
+      type,
       item_id: item.id,
       item_name: item.name,
-      quantity: round2(quantity),
-      unit: String(input.unit || item.unit),
+      quantity: Math.abs(round2(quantity)),
+      unit,
       unit_cost: round2(unitCost),
-      supplier_id: input.supplierId || null,
+      supplier_id: type === 'entrada' ? (input.supplierId || null) : null,
       user_id: user ? user.id : null,
       user_name: user ? user.name : 'Sistema',
-      note: String(input.note || '').trim(),
-      total: round2(quantity * unitCost),
+      note,
+      total: round2(Math.abs(quantity) * unitCost),
       stock_before: Number(item.stock),
       stock_after: round2(updatedItem.stock),
       created_at: now,
       updated_at: now,
       deleted_at: null,
     };
-    return { item: updatedItem, movement };
+    return { item: updatedItem, movement, costsProvided: hasCost };
   };
   if (localEnabled()) {
     const { item: updatedItem, movement } = buildEntry(await dbGet(STORES.INVENTORY, itemId));
@@ -267,6 +293,17 @@ export async function addInventoryEntry(input) {
     stores: [STORES.INVENTORY, STORES.MOVEMENTS, STORES.OUTBOX],
     buildEntries(item) {
       entry = buildEntry(item);
+      if (transactional) {
+        const [inventory, outbox] = pendingWrite(STORES.INVENTORY, entry.item, 'inventory_move');
+        const { movement } = entry;
+        outbox.value.payload = { id: itemId, movement: {
+          id: movement.id, inventario_id: itemId, usuario_id: state.user.remote_id,
+          tipo: type, delta: quantity, unidad: movement.unit,
+          costo_unitario: entry.costsProvided ? movement.unit_cost : null,
+          proveedor_id: movement.supplier_id, motivo: movement.note, creado_en: movement.created_at,
+        } };
+        return [inventory, { store: STORES.MOVEMENTS, value: movement }, outbox];
+      }
       return [...pendingWrite(STORES.INVENTORY, entry.item), ...pendingWrite(STORES.MOVEMENTS, entry.movement)];
     },
   });
@@ -396,6 +433,13 @@ export async function createOrder({ items, customer, channel = 'Mostrador', paym
   }
   const cleanItems = (items || []).filter(item => item && item.id);
   if (!cleanItems.length) throw new Error('Agrega al menos un producto al carrito.');
+  const transactional = !localEnabled() && getSupabaseConfig().transactionalSales === true
+    && state.user.remote_id && cashSession && !cashSession.demo;
+  if (transactional && (status !== 'Nueva' || cleanItems.length > 200
+      || cleanItems.some(item => !Number.isSafeInteger(Number(item.qty)) || Number(item.qty) <= 0
+        || !Number.isFinite(Number(item.price)) || Number(item.price) < 0))) {
+    throw new Error('Revisa las cantidades, precios y estado antes de registrar la venta.');
+  }
   const orderItems = cleanItems.map(item => ({
     product_id: item.id,
     name: item.name,
@@ -433,6 +477,7 @@ export async function createOrder({ items, customer, channel = 'Mostrador', paym
     cash_session_id: cashSession && !cashSession.demo ? cashSession.id : null,
     local_cash_session_id: cashSession?.id || null,
     demo_sale: cashSession?.demo === true,
+    ...(transactional ? { transactional_sale: true } : {}),
     receipt_business: { business_name: state.settings.business_name, rnc: state.settings.rnc,
       address: state.settings.address, phone: state.settings.phone },
     amount_received: paid && paymentMethod === 'Efectivo' && amountReceived != null ? round2(Number(amountReceived)) : null,
@@ -448,7 +493,7 @@ export async function createOrder({ items, customer, channel = 'Mostrador', paym
     await reload();
     return result;
   }
-  await persist(STORES.ORDERS, row);
+  await persist(STORES.ORDERS, row, transactional ? 'sale_create' : undefined);
   await reload();
   return row;
 }
@@ -472,7 +517,8 @@ export async function advanceOrder(id) {
     await reload();
     return result;
   }
-  await persist(STORES.ORDERS, updated);
+  const transactional = row.transactional_sale || getSupabaseConfig().transactionalSales === true;
+  await persist(STORES.ORDERS, updated, transactional && !row.demo_sale ? 'sale_status' : undefined);
   await reload();
   return updated;
 }

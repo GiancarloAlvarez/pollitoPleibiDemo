@@ -238,8 +238,14 @@ export async function restRequest(path, options = {}) {
     }
     if (code === 'PGRST202' || /could not find the function/i.test(error.message)) {
       const fn = String(path).replace(/^rpc\//, '').split('?')[0];
+      const migrations = {
+        registrar_venta: '20261210_venta_transaccional.sql',
+        avanzar_cocina_venta: '20261210_venta_transaccional.sql',
+        registrar_movimiento_inventario: '20261210_inventario_transaccional.sql',
+      };
+      const migration = migrations[fn] || '20261117_caja_apertura_cierre.sql';
       throw schemaError(path, 'SUPABASE_SCHEMA_OUTDATED',
-        `La base de datos de Supabase no tiene la función ${fn}. Aplica la migración docs/supabase/20261117_caja_apertura_cierre.sql en el SQL Editor y espera a que PostgREST recargue el esquema. Los pendientes se conservan.`);
+        `La base de datos de Supabase no tiene la función ${fn}. Aplica la migración docs/supabase/${migration} en el SQL Editor y espera a que PostgREST recargue el esquema. Los pendientes se conservan.`);
     }
     if (code === '42703') {
       const column = (error.data && error.data.message) || error.message;

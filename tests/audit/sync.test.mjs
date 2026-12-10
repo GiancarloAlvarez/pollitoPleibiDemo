@@ -2,13 +2,27 @@ import {before,after,test} from 'node:test';import assert from 'node:assert/stri
 import {browserHarness} from './browser-harness.mjs';
 let harness,session,paid,unpaid,first,retry,sync;
 let failPayment=true, failCatalog=false;
+let clearSessionAfterPayment;
+const saleAttempts = [];
+const committedSales = new Map();
 const requests=[];const remote = new Map();
 before(async()=>{
- harness=await browserHarness({transport:r=>{
+ harness=await browserHarness({transport:async r=>{
   const req=r.request(),u=new URL(req.url());if(!u.pathname.startsWith('/rest/v1/'))return r.abort();
   const headers={'access-control-allow-origin':'*','access-control-allow-headers':'*','access-control-allow-methods':'GET,POST,OPTIONS'};
    if(req.method()==='OPTIONS')return r.fulfill({status:204,headers});
    const table=u.pathname.split('/').at(-1);
+   if (req.method() === 'POST' && table === 'registrar_venta') {
+     const body = req.postDataJSON();
+     saleAttempts.push(body);
+     const { p_orden: order, p_lineas: lines } = body;
+     if (!committedSales.has(order.id)) {
+       committedSales.set(order.id, { orden_id: order.id, numero_orden: 9001, pagado: order.pagado,
+         lineas: lines.length, total: order.total });
+       return r.abort('connectionfailed');
+     }
+     return r.fulfill({ status: 200, headers, json: committedSales.get(order.id) });
+   }
    if(req.method()==='GET') {
      if(table==='productos') {
        const ids=u.searchParams.get('id');
@@ -29,7 +43,11 @@ before(async()=>{
      return r.fulfill({status:200,headers,contentType:'application/json',body:JSON.stringify(rows)});
    }
    if(req.method()!=='POST')return r.abort();
-   const body=req.postDataJSON();requests.push({table,body,conflict:u.searchParams.get('on_conflict')});if(table==='pagos'&&failPayment){failPayment=false;return r.abort('connectionfailed')}
+  const body=req.postDataJSON();requests.push({table,body,conflict:u.searchParams.get('on_conflict')});if(table==='pagos'&&failPayment){failPayment=false;return r.abort('connectionfailed')}
+   if (table === 'pagos' && body.orden_id === clearSessionAfterPayment) {
+     clearSessionAfterPayment = null;
+     await req.frame().page().evaluate(async () => (await import('/js/core/supabase.js')).clearSession());
+   }
    remote.set(`${table}:${body.id}`,body);return r.fulfill({status:204,headers});
  }});session=await harness.page('cajero');const p=session.page;
  paid=await p.evaluate(async()=>{const{state}=await import('/js/core/state.js');return(await import('/js/core/repo.js')).createOrder({items:state.products.slice(0,2).map(p=>({...p,qty:1})),customer:'QA sync paid',paymentMethod:'Tarjeta'})});
@@ -38,6 +56,40 @@ before(async()=>{
  sync=()=>p.evaluate(async()=>{Object.defineProperty(navigator,'onLine',{value:true,configurable:true});try{const result=await(await import('/js/core/sync.js')).syncNow({silent:true});const pending=await(await import('/js/core/db.js')).dbGetAll('outbox');return {ok:result.ok,message:result.error?.message,pending:pending.filter(e=>e.table==='orders').map(e=>e.payload.id)}}finally{Object.defineProperty(navigator,'onLine',{value:false,configurable:true})}});
  first=await sync();retry=await sync();
  unpaid=await p.evaluate(async()=>{const{state}=await import('/js/core/state.js');return(await import('/js/core/repo.js')).createOrder({items:[{...state.products[0],qty:1}],customer:'QA sync unpaid',paymentMethod:'Pendiente',paid:false})});await sync();
+});
+
+test('POS remoto reintenta el mismo payload RPC después de perder la respuesta', async () => {
+ const order = await session.page.evaluate(async () => {
+  const { getSupabaseConfig, saveSupabaseConfig } = await import('/js/config.js');
+  const { state } = await import('/js/core/state.js');
+  const { dbPut, STORES } = await import('/js/core/db.js');
+  const { createOrder } = await import('/js/core/repo.js');
+  const config = getSupabaseConfig();
+  const user = state.user;
+  saveSupabaseConfig({ transactionalSales: true });
+  try {
+   state.user = { ...user, remote_id: crypto.randomUUID() };
+   const cash = { id: crypto.randomUUID(), usuario_id: state.user.remote_id, estado: 'abierta' };
+   await dbPut(STORES.CASH_SESSIONS, cash);
+   return await createOrder({ items: [{ ...state.products[0], qty: 1 }], cashSession: cash, paymentMethod: 'Tarjeta' });
+  } finally {
+   state.user = user;
+   saveSupabaseConfig({ transactionalSales: config.transactionalSales === true });
+  }
+ });
+ const lost = await sync();
+ assert.equal(lost.ok, false);
+ assert.ok(lost.pending.includes(order.id));
+ assert.ok(committedSales.has(order.id));
+ const retry = await sync();
+ assert.equal(retry.ok, true, retry.message);
+ assert.ok(!retry.pending.includes(order.id));
+ const code = await session.page.evaluate(async id => (await (await import('/js/core/db.js')).dbGet('orders', id)).code, order.id);
+ assert.equal(code, '#9001');
+ const attempts = saleAttempts.filter(({ p_orden }) => p_orden.id === order.id);
+ assert.equal(attempts.length, 2);
+ assert.deepEqual(attempts[0], attempts[1]);
+ assert.ok(!requests.some(({ body }) => body.id === order.id || body.orden_id === order.id));
 });
 after(async()=>{await session?.close();await harness?.close()});
 
@@ -108,7 +160,7 @@ test('un producto nuevo se envía antes de una venta bloqueada y se verifica por
   const { dbAtomicPut } = await import('/js/core/db.js');
   const { createOrder } = await import('/js/core/repo.js');
   const product = { id: crypto.randomUUID(), name: 'Producto de prueba', price: 100, cost: 45 };
-  const missing = { ...product, id: crypto.randomUUID(), name: 'Producto sin alta' };
+  const missing = { ...product, id: '1d232b34-c9fc-4f7b-b170-e0608ace2b80', name: 'Tenders x5' };
   const order = await createOrder({ items: [{ ...missing, qty: 1 }], paymentMethod: 'Pendiente', paid: false });
   const linkedOrder = await createOrder({ items: [{ ...product, qty: 1 }], paymentMethod: 'Pendiente', paid: false });
   const later = new Date(Date.now() + 1000).toISOString();
@@ -120,7 +172,7 @@ test('un producto nuevo se envía antes de una venta bloqueada y se verifica por
  });
  const blocked = await sync();
  assert.equal(blocked.ok, false);
- assert.ok(blocked.message.includes(result.missing.id));
+ assert.equal(blocked.message, `Supabase no confirmó el producto «Tenders x5» (${result.missing.id}). La venta sigue pendiente.`);
  assert.ok(blocked.pending.includes(result.order.id));
  assert.ok(remote.has(`productos:${result.product.id}`));
  assert.ok(!remote.has(`ordenes:${result.order.id}`));
@@ -134,6 +186,30 @@ test('un producto nuevo se envía antes de una venta bloqueada y se verifica por
  assert.ok(!recovered.pending.includes(result.order.id));
  assert.ok(!recovered.pending.includes(result.linkedOrder.id));
  assert.ok(requests.findIndex(entry => entry.body.id === result.linkedOrder.id) > productPost);
+});
+
+test('si se pierde la sesión después del pago, la venta conserva el pendiente hasta confirmar con sesión', async () => {
+ const order = await session.page.evaluate(async () => {
+  const { state } = await import('/js/core/state.js');
+  const { createOrder } = await import('/js/core/repo.js');
+  return createOrder({ items: [{ ...state.products[0], qty: 1 }], paymentMethod: 'Tarjeta' });
+ });
+ remote.set(`productos:${order.items[0].product_id}`, { id: order.items[0].product_id });
+ clearSessionAfterPayment = order.id;
+ const unconfirmed = await sync();
+ assert.equal(unconfirmed.ok, false);
+ assert.match(unconfirmed.message, /sesión vigente/);
+ assert.ok(unconfirmed.pending.includes(order.id));
+ const paymentsForOrder = () => [...remote.values()].filter(row => row.orden_id === order.id && row.metodo);
+ assert.equal(paymentsForOrder().length, 1);
+ const originalPayment = paymentsForOrder()[0];
+ await session.page.evaluate(() => localStorage.setItem('pollito-supabase-session', JSON.stringify({
+  access_token: 'fixture', expires_at: Date.now() + 3600000,
+ })));
+ const recovered = await sync();
+ assert.equal(recovered.ok, true, recovered.message);
+ assert.ok(!recovered.pending.includes(order.id));
+ assert.deepEqual(paymentsForOrder(), [originalPayment]);
 });
 
 test('una lectura rechazada conserva el cursor y el reintento descarga todas las páginas', async () => {

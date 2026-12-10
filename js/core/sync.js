@@ -1,5 +1,5 @@
-import { STORES, dbGetAll, dbPut, dbDelete, dbGet, dbCount } from './db.js';
-import { uid } from './utils.js';
+import { STORES, dbGetAll, dbPut, dbDelete, dbGet, dbCount, dbAtomicPut } from './db.js';
+import { round2, uid } from './utils.js';
 import { getSupabaseConfig, isSupabaseConfigured } from '../config.js';
 import { upsertRow, deleteRow, pullRows, restRequest } from './supabase.js';
 import { toRemote, remoteDetailRowsFor, pagoRow, fromRemote, REMOTE_TABLES, PUSH_RANK } from './schema-map.js';
@@ -97,6 +97,80 @@ async function mapTable(logical) {
   return (config.tables && config.tables[logical]) || REMOTE_TABLES[logical] || logical;
 }
 
+async function pushInventoryMove(entry) {
+  const requested = entry.payload.movement;
+  const ack = await restRequest('rpc/registrar_movimiento_inventario', {
+    method: 'POST', body: { p_movimiento: requested },
+  });
+  const movement = ack?.movimiento;
+  if (movement?.id !== requested.id || movement.inventario_id !== requested.inventario_id
+      || movement.usuario_id !== requested.usuario_id || movement.tipo !== requested.tipo
+      || movement.unidad !== requested.unidad || movement.existencia_anterior == null
+      || movement.existencia_resultante == null || Number(movement.cantidad) !== Math.abs(requested.delta)
+      || round2(Number(movement.existencia_resultante) - Number(movement.existencia_anterior)) !== requested.delta) {
+    throw new Error('Supabase no confirmó el movimiento completo. Se conserva el pendiente.');
+  }
+  // Un ACK repetido devuelve el saldo del movimiento, que puede ser más antiguo que el saldo actual.
+  const table = await mapTable('inventory');
+  const params = new URLSearchParams({ id: `eq.${entry.payload.id}`, select: '*' });
+  const rows = await restRequest(`${table}?${params}`, { requireSession: true });
+  const current = rows?.[0];
+  if (current?.id !== requested.inventario_id || current.existencia == null
+      || !Number.isFinite(Number(current.existencia))) {
+    throw new Error('Supabase no devolvió el saldo actual. El movimiento queda pendiente de confirmación.');
+  }
+  const localMovement = await dbGet(STORES.MOVEMENTS, movement.id);
+  await dbAtomicPut(null, {
+    store: STORES.OUTBOX, all: true, stores: [STORES.OUTBOX, STORES.INVENTORY, STORES.MOVEMENTS],
+    buildEntries(pending) {
+      const changes = [
+        { store: STORES.MOVEMENTS, value: fromRemote('movements', movement, localMovement) },
+        { store: STORES.OUTBOX, deleteKey: entry.id },
+      ];
+      if (!pending.some(row => row.id !== entry.id && row.table === 'inventory' && row.payload.id === current.id)) {
+        changes.push({ store: STORES.INVENTORY, value: fromRemote('inventory', current) });
+      }
+      return changes;
+    },
+  });
+  window.dispatchEvent(new CustomEvent('sync:data'));
+}
+
+async function pushTransactionalSale(order) {
+  const header = toRemote('orders', order);
+  delete header.numero_orden;
+  const lines = remoteDetailRowsFor(order).map(({ id, orden_id, ...line }) => line);
+  const receipt = await restRequest('rpc/registrar_venta', {
+    method: 'POST',
+    body: { p_orden: header, p_lineas: lines },
+  });
+  if (receipt?.orden_id !== order.id || !Number.isSafeInteger(receipt.numero_orden)
+      || receipt.numero_orden <= 0 || receipt.lineas !== lines.length
+      || receipt.pagado !== order.paid || receipt.total == null || Number(receipt.total) !== header.total) {
+    throw new Error('Supabase no confirmó la venta completa. Se conserva el pendiente.');
+  }
+  // El folio se guarda aun si una descarga anterior ya vio esta orden durante un reintento.
+  await dbAtomicPut(null, {
+    store: STORES.ORDERS, key: order.id, stores: [STORES.ORDERS],
+    buildEntries(local) {
+      if (!local) throw new Error('Falta la orden local para guardar el folio confirmado.');
+      return [{ store: STORES.ORDERS, value: { ...local, code: `#${receipt.numero_orden}` } }];
+    },
+  });
+  window.dispatchEvent(new CustomEvent('sync:data'));
+}
+
+async function pushSaleStatus(order) {
+  const estado = toRemote('orders', order).estado;
+  const receipt = await restRequest('rpc/avanzar_cocina_venta', {
+    method: 'POST', body: { p_id: order.id, p_estado: estado },
+  });
+  const states = ['nueva', 'preparando', 'lista', 'entregada'];
+  if (receipt?.orden_id !== order.id || states.indexOf(receipt.estado) < states.indexOf(estado)) {
+    throw new Error('Supabase no confirmó el estado de cocina. Se conserva el pendiente.');
+  }
+}
+
 async function pushOrderCompound(order, attempt = 0) {
   if (order.demo_sale) throw new Error('Venta de caja demo: permanece local y no se envía al proyecto real.');
   const payload = toRemote('orders', order);
@@ -136,7 +210,10 @@ async function pushOrderCompound(order, attempt = 0) {
   const table = await mapTable('orders');
   const detailsTable = await mapTable('order_details');
   const paymentsTable = await mapTable('payments');
-  const rows = await restRequest(`${table}?id=eq.${encodeURIComponent(order.id)}&select=*,${detailsTable}(*),${paymentsTable}(*)`);
+  const rows = await restRequest(
+    `${table}?id=eq.${encodeURIComponent(order.id)}&select=*,${detailsTable}(*),${paymentsTable}(*)`,
+    { requireSession: true },
+  );
   const confirmed = rows?.[0];
   const equivalent = (left, right) => left && typeof left === 'object'
     ? Object.keys(left).length === Object.keys(right || {}).length && Object.entries(left).every(([key, value]) => equivalent(value, right?.[key]))
@@ -163,6 +240,10 @@ async function pushOutbox() {
     if (productPriority) return productPriority;
     const byTime = String(a.created_at).localeCompare(String(b.created_at));
     if (byTime !== 0) return byTime;
+    if (a.table === 'orders' && b.table === 'orders') {
+      const phase = entry => entry.op === 'sale_create' ? 0 : entry.op === 'sale_status' ? 2 : 1;
+      return phase(a) - phase(b);
+    }
     return (PUSH_RANK[a.table] ?? 99) - (PUSH_RANK[b.table] ?? 99);
   });
   if (!entries.length) return 0;
@@ -172,10 +253,12 @@ async function pushOutbox() {
   let skipped = 0;
   let pendingError;
   const failedProducts = new Set();
+  const blockedInventory = new Set();
   const blockedOrders = new Set();
   const blockedProfiles = new Set();
   for (const entry of entries) {
     if (entry.table === 'products' && failedProducts.has(entry.payload.id)) continue;
+    if (entry.table === 'inventory' && blockedInventory.has(entry.payload.id)) continue;
     if (entry.table === 'orders' && blockedOrders.has(entry.payload.id)) continue;
     if (entry.table === 'users' && blockedProfiles.has(entry.payload.remote_id)) continue;
     const ctx = {};
@@ -198,13 +281,20 @@ async function pushOutbox() {
         await upsertRow(await mapTable('users'), toRemote('users', entry.payload, ctx), 'id');
       } else if (entry.table === 'orders') {
         const owner = usersById.get(String(entry.payload.user_id));
-        await pushOrderCompound({ ...entry.payload, remote_user_id: entry.payload.remote_user_id || owner?.remote_id || null });
+        const order = { ...entry.payload, remote_user_id: entry.payload.remote_user_id || owner?.remote_id || null };
+        if (entry.op === 'sale_create') await pushTransactionalSale(order);
+        else if (entry.op === 'sale_status') await pushSaleStatus(order);
+        else await pushOrderCompound(order);
+      } else if (entry.op === 'inventory_move') {
+        await pushInventoryMove(entry);
+      } else if (entry.op === 'inventory_metadata') {
+        const metadata = toRemote('inventory', entry.payload);
+        delete metadata.existencia;
+        await upsertRow(await mapTable('inventory'), metadata);
       } else if (entry.table === 'movements') {
         const owner = entry.payload.user_id ? usersById.get(String(entry.payload.user_id)) : null;
         if (!owner || !owner.remote_id) {
-          await pushUnsupported(entry, 'movimiento de un usuario sin identidad de Supabase');
-          skipped += 1;
-          setStatus({ pending: entries.length - pushed - skipped });
+          pendingError ??= new Error('Hay un movimiento sin identidad de Supabase. Se conserva pendiente para revisión.');
           continue;
         }
         const payload = toRemote('movements', { ...entry.payload, remote_user_id: owner.remote_id }, ctx);
@@ -212,7 +302,7 @@ async function pushOutbox() {
       } else {
         await upsertRow(await mapTable(entry.table), toRemote(entry.table, entry.payload, ctx), entry.payload.key ? 'key' : 'id');
       }
-      await dbDelete(STORES.OUTBOX, entry.id);
+      if (entry.op !== 'inventory_move') await dbDelete(STORES.OUTBOX, entry.id);
       pushed += 1;
       setStatus({ pending: entries.length - pushed - skipped, state: 'syncing' });
     } catch (error) {
@@ -223,7 +313,13 @@ async function pushOutbox() {
         pendingError ??= error;
         continue;
       }
-      if (entry.table === 'orders' && error.code === ORDER_PRODUCT_UNCONFIRMED) {
+      if (entry.table === 'inventory' && [400, 403, 409, 422].includes(error.status)) {
+        blockedInventory.add(entry.payload.id);
+        pendingError ??= error;
+        continue;
+      }
+      if (entry.table === 'orders' && (error.code === ORDER_PRODUCT_UNCONFIRMED
+        || (['sale_create', 'sale_status'].includes(entry.op) && [400, 403, 409, 422].includes(error.status)))) {
         blockedOrders.add(entry.payload.id);
         pendingError ??= error;
         continue;
@@ -253,7 +349,9 @@ async function pullChanges() {
   const startedAt = new Date().toISOString();
   const meta = await dbGet(STORES.META, LAST_SYNC_KEY);
   const since = meta && meta.value ? meta.value : '1970-01-01T00:00:00.000Z';
+  const transactional = getSupabaseConfig().transactionalSales === true;
   let changed = false;
+  let skippedPendingGeneral = false;
   const pending = await dbGetAll(STORES.OUTBOX);
   for (const logical of PULL_TABLES) {
     const table = await mapTable(logical);
@@ -261,14 +359,32 @@ async function pullChanges() {
     const productMeta = logical === 'products' ? await dbGet(STORES.META, PRODUCT_SYNC_KEY) : null;
     let rows;
     try {
-      rows = logical === 'products'
-        ? await pullRows(table, productMeta?.value, select, { paginate: true })
-        : await pullRows(table, since, select);
+      if (logical === 'inventory' && transactional) {
+        // El instante de inicio de una transacción no siempre coincide con su orden de confirmación.
+        rows = await pullRows(table, null, select, { paginate: true });
+      } else {
+        rows = logical === 'products'
+          ? await pullRows(table, productMeta?.value, select, { paginate: true })
+          : await pullRows(table, since, select);
+      }
     } catch (error) {
-      if (logical === 'orders' || logical === 'products') throw error;
+      if (logical === 'orders' || logical === 'products' || (logical === 'inventory' && transactional)) throw error;
       if (error.status === 404) continue;
       if (error.status === 400 || error.status === 401 || error.status === 403) continue;
       throw error;
+    }
+    if (logical === 'inventory' && transactional) {
+      await dbAtomicPut(null, {
+        store: STORES.OUTBOX, all: true, stores: [STORES.OUTBOX, STORES.INVENTORY],
+        buildEntries(currentPending) {
+          const pendingIds = new Set(currentPending.filter(entry => entry.table === 'inventory').map(entry => entry.payload.id));
+          const entries = rows.filter(row => !pendingIds.has(row.id))
+            .map(row => ({ store: STORES.INVENTORY, value: fromRemote('inventory', row) }));
+          changed ||= entries.length > 0;
+          return entries;
+        },
+      });
+      continue;
     }
     const prepared = [];
     let skippedPending = false;
@@ -298,9 +414,11 @@ async function pullChanges() {
     }
     if (logical === 'products') {
       if (!skippedPending) await dbPut(STORES.META, { key: PRODUCT_SYNC_KEY, value: startedAt });
+    } else if (skippedPending) {
+      skippedPendingGeneral = true;
     }
   }
-  await dbPut(STORES.META, { key: LAST_SYNC_KEY, value: startedAt });
+  if (!skippedPendingGeneral) await dbPut(STORES.META, { key: LAST_SYNC_KEY, value: startedAt });
   setStatus({ lastSync: startedAt });
   if (changed) {
     window.dispatchEvent(new CustomEvent('sync:data'));

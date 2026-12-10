@@ -203,7 +203,11 @@ export async function dbAtomicPut(entries, read) {
     const tx = db.transaction([...new Set(stores)], 'readwrite');
     const write = (build) => {
       try {
-        for (const entry of build()) tx.objectStore(entry.store).put(entry.value);
+        for (const entry of build()) {
+          const store = tx.objectStore(entry.store);
+          if (entry.deleteKey !== undefined) store.delete(entry.deleteKey);
+          else store.put(entry.value);
+        }
       } catch (error) {
         tx.abort();
         reject(error);
@@ -213,7 +217,8 @@ export async function dbAtomicPut(entries, read) {
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('No se guardó la operación.'));
     if (read) {
-      const request = tx.objectStore(read.store).get(read.key);
+      const source = tx.objectStore(read.store);
+      const request = read.all ? source.getAll() : source.get(read.key);
       request.onsuccess = () => write(() => read.buildEntries(request.result));
     } else {
       write(() => entries);

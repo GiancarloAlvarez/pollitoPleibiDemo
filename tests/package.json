@@ -14,8 +14,9 @@
     "audit:e2e": "node --test audit/scenarios.test.mjs",
     "audit:auth": "node --test audit/auth-remote.test.mjs",
     "audit:proyecto-nuevo": "node --test audit/fresh-supabase.test.mjs",
-    "audit:sync": "node --test audit/sync.test.mjs",
+    "audit:sync": "node --test audit/sync.test.mjs audit/inventory-sync.test.mjs",
     "audit:sales": "node --test audit/cash-database.test.mjs audit/cash-receipt.test.mjs",
+    "audit:venta-transaccional": "node --test audit/transactional-sale.test.mjs",
     "test:local": "node --test audit/local-service.test.mjs audit/local-browser.test.mjs"
   },
   "dependencies": {

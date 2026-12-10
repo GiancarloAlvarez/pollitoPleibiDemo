@@ -1,4 +1,4 @@
-const CACHE = 'pollito-pleibi-v17-inventario-local';
+const CACHE = 'pollito-pleibi-v19-inventario-transaccional';
 
 const ASSETS = [
   './',
